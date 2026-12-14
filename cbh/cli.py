@@ -960,6 +960,74 @@ _Attach the Foundry test file producing the exploit._
     if platform == "intigriti":
         return common + "\n## CVSS 3.1 vector\n`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N` (fill in)\n"
 
+    if platform == "pentest":
+        # Formal penetration-test / security-assessment finding, not a bounty
+        # submission: executive framing, a risk-rating table, a full CVSS 3.1
+        # vector, OWASP WSTG + optional compliance mapping, and a retest hook.
+        return f"""# {title}
+
+| Field | Value |
+|---|---|
+| **Finding ID** | _<ENGAGEMENT>-{datetime.date.today().strftime('%Y')}-NNN_ |
+| **Severity** | {severity} |
+| **Affected asset** | {asset} |
+| **Status** | Open |
+| **Date identified** | {today} |
+| **Tester** | {user} |
+
+## Executive summary
+
+{summary}
+
+_State the business risk in one or two plain-language sentences a non-technical
+stakeholder can act on — what an attacker gains and why it matters._
+
+## Risk rating
+
+| Dimension | Rating | Notes |
+|---|---|---|
+| Likelihood | _High / Medium / Low_ | _exploit complexity, pre-conditions_ |
+| Impact | _High / Medium / Low_ | _confidentiality / integrity / availability_ |
+| **Overall** | **{severity}** | _justification_ |
+
+**CVSS 3.1 vector:** `AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N` _(fill in — must match the severity above)_
+
+## Affected scope
+
+- Asset: {asset}
+- _List every endpoint / host / parameter this finding applies to._
+
+## Technical details & reproduction
+
+{steps}
+
+_Attach the replay evidence record (`cbh replay`) — request/response SHA-256 and
+timestamp — as the chain-of-custody artifact._
+
+## Impact
+
+{impact}
+
+## Remediation
+
+{remediation}
+
+**Remediation priority:** _Immediate / Short-term / Long-term_
+
+## References & mappings
+
+- OWASP WSTG: _WSTG-XXXX-NN_
+- OWASP Top 10 (2021): _AXX:2021 – <category>_
+- CWE: _CWE-NNN_
+- Compliance (if applicable): _e.g. ISO/IEC 27001 A.8.x · PCI DSS 6.x · IEC 62443-x-x_
+
+## Retest
+
+| Retest date | Method | Result | Verifier |
+|---|---|---|---|
+| _pending_ | `cbh retest {asset}` | _CLOSED / REOPENED_ | |
+"""
+
     # Default: H1
     return common
 
@@ -1005,6 +1073,213 @@ def _load_diff_engine():
         sys.path.insert(0, str(engine_dir))
     import diff as diff_engine  # noqa: PLC0415 (lazy, clone-mode-only import)
     return diff_engine
+
+
+def _load_engine_module(name: str):
+    """Import a flat engine/ module (coverage/replay/retest/closure/state) in
+    clone mode. These aren't packaged with the pip-installed cbh. Returns the
+    module or None if the engine tree isn't present."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / f"{name}.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import importlib
+    return importlib.import_module(name)
+
+
+def _read_engagement_state(path_arg: str) -> tuple[dict | None, str | None]:
+    """Load state.json from an engagement dir or a direct file path."""
+    p = Path(path_arg).expanduser()
+    if p.is_dir():
+        p = p / "state.json"
+    if not p.is_file():
+        return None, f"no engagement state at {p} (expected state.json)"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        return None, f"could not parse {p}: {e}"
+    if not isinstance(data, dict):
+        return None, f"invalid state.json at {p}: expected a JSON object"
+    return data, None
+
+
+def cmd_coverage(args: argparse.Namespace) -> int:
+    cov = _load_engine_module("coverage")
+    if cov is None:
+        print("[error] cbh coverage needs a full repo clone (engine/coverage.py not found)",
+              file=sys.stderr)
+        return 1
+    state, err = _read_engagement_state(args.engagement)
+    if err:
+        print(f"[error] {err}", file=sys.stderr)
+        return 1
+    report = cov.render_matrix(state)
+    stats = cov.coverage_stats(state)
+    section(f"coverage — {state.get('name', args.engagement)}")
+    say(report)
+    if args.out:
+        out_path = Path(args.out).resolve()
+        cwd = Path.cwd().resolve()
+        if cwd != out_path.parent and cwd not in out_path.parents:
+            print("[error] --out path must be within cwd", file=sys.stderr); return 1
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report, encoding="utf-8")
+        say(f"  {color(str(out_path), 'bold')}")
+    # Non-zero exit when recall gaps remain — usable as a CI gate.
+    return 0 if stats["tested_cells"] == stats["total_cells"] else 3
+
+
+def _collect_expectations(replaymod, args: argparse.Namespace) -> list[dict]:
+    exps: list[dict] = []
+    if getattr(args, "finding", None):
+        exps += replaymod.parse_expectations(Path(args.finding).read_text(encoding="utf-8"))
+    if args.expect_status is not None:
+        exps.append({"kind": "status", "value": args.expect_status})
+    for v in (args.expect_contains or []):
+        exps.append({"kind": "body_contains", "value": v})
+    for v in (args.expect_absent or []):
+        exps.append({"kind": "body_absent", "value": v})
+    for v in (args.expect_header or []):
+        exps.append({"kind": "header", "value": v})
+    return exps
+
+
+def _extract_request_block(text: str) -> str:
+    """Pull a raw HTTP request out of a finding markdown: a fenced ```http block
+    if present, else the text up to the first expectation marker.
+
+    Without a fence, inline `expect-*:` lines / an `## Expected` heading would
+    otherwise be swallowed into the request body (a GET+body many servers reset).
+    They are expectations, not the request, so they are cut here."""
+    fence = re.search(r"(?is)```(?:http|request)?\s*\n(.*?)```", text)
+    if fence and re.match(r"(?im)^\s*(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\S",
+                          fence.group(1)):
+        return fence.group(1).strip()
+    cut = re.search(r"(?im)^\s*(?:expect-(?:status|contains|absent|header)\s*:|##+\s*expected\b)",
+                    text)
+    return (text[:cut.start()] if cut else text).strip()
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    replaymod = _load_engine_module("replay")
+    if replaymod is None:
+        print("[error] cbh replay needs a full repo clone (engine/replay.py not found)",
+              file=sys.stderr)
+        return 1
+    req_path = Path(args.request)
+    if not req_path.is_file():
+        print(f"[error] request file not found: {req_path}", file=sys.stderr)
+        return 1
+    raw = req_path.read_text(encoding="utf-8")
+    try:
+        request = replaymod.parse_http_request(_extract_request_block(raw))
+    except ValueError as e:
+        print(f"[error] {e}", file=sys.stderr)
+        return 1
+    expectations = _collect_expectations(replaymod, args)
+
+    proxy = args.proxy if getattr(args, "proxy", None) else \
+        ((detect_burp() or "http://127.0.0.1:8080") if getattr(args, "burp", False) else None)
+    insecure = bool(proxy) or getattr(args, "insecure", False)
+
+    section(f"replay — {request['method']} {request['url']}")
+    if proxy:
+        say(color(f"  routing via proxy {proxy}", "yellow"))
+    result = replaymod.run_replay(
+        request, expectations,
+        lambda rq: replaymod.send_request(rq, timeout=args.timeout, proxy=proxy, insecure=insecure))
+    evidence = replaymod.make_evidence(request, result)
+    say(replaymod.render_result(request, result, evidence))
+
+    if args.out:
+        out_path = Path(args.out).resolve()
+        cwd = Path.cwd().resolve()
+        if cwd != out_path.parent and cwd not in out_path.parents:
+            print("[error] --out path must be within cwd", file=sys.stderr); return 1
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(replaymod.render_result(request, result, evidence), encoding="utf-8")
+        ev_path = out_path.with_suffix(".evidence.json")
+        ev_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+        say(f"  {color(str(out_path), 'bold')}")
+        say(f"  {color(str(ev_path), 'dim')}  (evidence record)")
+    return {"CONFIRMED": 0, "FAILED": 2, "INCONCLUSIVE": 3}[result["verdict"]]
+
+
+def cmd_retest(args: argparse.Namespace) -> int:
+    retestmod = _load_engine_module("retest")
+    replaymod = _load_engine_module("replay")
+    if retestmod is None:
+        print("[error] cbh retest needs a full repo clone (engine/retest.py not found)",
+              file=sys.stderr)
+        return 1
+    ledger_path = Path(args.ledger).expanduser().resolve()
+    cwd = Path.cwd().resolve()
+    if cwd != ledger_path.parent and cwd not in ledger_path.parents:
+        print("[error] --ledger path must be within cwd", file=sys.stderr); return 1
+    if ledger_path.is_file():
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    else:
+        ledger = retestmod.new_ledger()
+
+    def _finding_id(text: str, fallback: str) -> str:
+        m = re.search(r"(?im)^\s*id\s*:\s*(\S+)\s*$", text)
+        return m.group(1) if m else fallback
+
+    def save():
+        ledger_path.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+
+    section(f"retest — {args.action}")
+    if args.action == "register":
+        if not args.finding:
+            print("[error] register needs a finding file", file=sys.stderr); return 1
+        text = Path(args.finding).read_text(encoding="utf-8")
+        md = parse_finding_metadata(text)
+        fid = _finding_id(text, Path(args.finding).stem)
+        retestmod.register(ledger, fid, {"title": md.get("title"), "severity": md.get("severity"),
+                                         "asset": md.get("asset") or md.get("endpoint")})
+        save()
+        say(f"  registered {color(fid, 'bold')} as OPEN")
+    elif args.action == "run":
+        if replaymod is None:
+            print("[error] retest run needs engine/replay.py", file=sys.stderr); return 1
+        if not args.finding:
+            print("[error] run needs a finding file (with a request block + expectations)",
+                  file=sys.stderr); return 1
+        text = Path(args.finding).read_text(encoding="utf-8")
+        fid = _finding_id(text, Path(args.finding).stem)
+        try:
+            request = replaymod.parse_http_request(_extract_request_block(text))
+        except ValueError as e:
+            print(f"[error] {e}", file=sys.stderr); return 1
+        expectations = replaymod.parse_expectations(text)
+        proxy = args.proxy if getattr(args, "proxy", None) else \
+            ((detect_burp() or "http://127.0.0.1:8080") if getattr(args, "burp", False) else None)
+        insecure = bool(proxy) or getattr(args, "insecure", False)
+        result = replaymod.run_replay(
+            request, expectations,
+            lambda rq: replaymod.send_request(rq, timeout=args.timeout, proxy=proxy, insecure=insecure))
+        evidence = replaymod.make_evidence(request, result)
+        md = parse_finding_metadata(text)
+        retestmod.register(ledger, fid, {"title": md.get("title"), "severity": md.get("severity"),
+                                         "asset": md.get("asset") or md.get("endpoint")})
+        rec = retestmod.apply_retest(ledger, fid, result["verdict"], evidence)
+        save()
+        say(f"  replay verdict: {color(result['verdict'], 'bold')}")
+        say(f"  {color(fid, 'bold')} → {color(rec['status'], 'green' if rec['status']=='CLOSED_FIXED' else 'yellow')}")
+        if rec["status"] == "REOPENED":
+            say(color("  ⚠ PoC still reproduces — the fix did NOT work.", "red"))
+    elif args.action == "report":
+        report = retestmod.render_report(ledger)
+        say(report)
+        if args.out:
+            out_path = Path(args.out).resolve()
+            if cwd != out_path.parent and cwd not in out_path.parents:
+                print("[error] --out path must be within cwd", file=sys.stderr); return 1
+            out_path.write_text(report, encoding="utf-8")
+            say(f"  {color(str(out_path), 'bold')}")
+    say(f"  ledger: {color(str(ledger_path), 'dim')}")
+    return 0
 
 
 def _resolve_recon_manifest(target: str, explicit_manifest: str | None) -> tuple[Path | None, str | None]:
@@ -1290,13 +1565,53 @@ def main() -> int:
     p_report = sub.add_parser("report", help="emit a report draft")
     p_report.add_argument("finding", help="path to finding markdown file")
     p_report.add_argument("--platform", default="h1",
-                          choices=["h1", "hackerone", "bugcrowd", "intigriti", "immunefi"],
-                          help="target platform ('hackerone' is an alias of 'h1')")
+                          choices=["h1", "hackerone", "bugcrowd", "intigriti", "immunefi", "pentest"],
+                          help="target platform ('hackerone' is an alias of 'h1'; "
+                               "'pentest' = formal assessment report, not a bounty submission)")
     p_report.add_argument("--reporter", default=None,
                           help="your platform handle for the Reporter line "
                                "(or set CBH_REPORTER); omitted -> placeholder")
     p_report.add_argument("--out", help="write draft to this path (else print to stdout)")
     p_report.set_defaults(func=cmd_report)
+
+    p_cov = sub.add_parser("coverage",
+                           help="recall-facing coverage matrix from an engagement's state.json")
+    p_cov.add_argument("engagement",
+                       help="engagement dir or path to its state.json")
+    p_cov.add_argument("--out", help="write the coverage report markdown to this path")
+    p_cov.set_defaults(func=cmd_coverage)
+
+    p_replay = sub.add_parser("replay",
+                              help="deterministically replay a PoC request and assert the result")
+    p_replay.add_argument("request", help="raw HTTP request file (.http), or a finding with a ```http block")
+    p_replay.add_argument("--finding", help="finding file to read expect-* assertions from")
+    p_replay.add_argument("--expect-status", type=int, default=None,
+                          help="assert the response status (e.g. 200)")
+    p_replay.add_argument("--expect-contains", action="append",
+                          help="assert the body contains this substring (repeatable)")
+    p_replay.add_argument("--expect-absent", action="append",
+                          help="assert the body does NOT contain this substring (repeatable)")
+    p_replay.add_argument("--expect-header", action="append",
+                          help="assert a response header, 'Name: substring' (repeatable)")
+    p_replay.add_argument("--timeout", type=int, default=10, help="request timeout seconds")
+    p_replay.add_argument("--insecure", action="store_true", help="disable TLS verification")
+    p_replay.add_argument("--out", help="write the result markdown (+ .evidence.json) here")
+    _add_proxy_args(p_replay)
+    p_replay.set_defaults(func=cmd_replay)
+
+    p_retest = sub.add_parser("retest",
+                              help="close the loop: track + verify a reported finding was fixed")
+    p_retest.add_argument("action", choices=["register", "run", "report"],
+                          help="register a finding, run a replay-driven retest, or render the report")
+    p_retest.add_argument("finding", nargs="?",
+                          help="finding file (for register / run)")
+    p_retest.add_argument("--ledger", default="retest.json",
+                          help="retest ledger JSON (default ./retest.json)")
+    p_retest.add_argument("--timeout", type=int, default=10, help="request timeout seconds")
+    p_retest.add_argument("--insecure", action="store_true", help="disable TLS verification")
+    p_retest.add_argument("--out", help="write the retest report markdown here (report action)")
+    _add_proxy_args(p_retest)
+    p_retest.set_defaults(func=cmd_retest)
 
     p_scope = sub.add_parser("scope", help="program scope tools (import a program's scope into scope.md)")
     scope_sub = p_scope.add_subparsers(dest="scope_command", required=True)

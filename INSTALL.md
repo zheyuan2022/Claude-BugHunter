@@ -1,5 +1,7 @@
 # Installation Guide
 
+> **Language:** **English** · [繁體中文](INSTALL.zh-TW.md)
+
 Step-by-step setup for the Claude-BugHunter skill bundle.
 
 ## Prerequisites

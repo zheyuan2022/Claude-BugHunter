@@ -20,7 +20,7 @@ Never write a report before validating. N/A submissions hurt your validity ratio
 ```
 
 Provide when prompted:
-- Platform (HackerOne / Bugcrowd / Intigriti / Immunefi)
+- Platform (HackerOne / Bugcrowd / Intigriti / Immunefi / **pentest**)
 - Bug class
 - Affected endpoint
 - Your two test accounts and their IDs
@@ -39,6 +39,14 @@ Provide when prompted:
 7. Supporting materials section
 
 ## Platform Selection
+
+### Pentest / Assessment Format (`--platform pentest`)
+For a **formal penetration-test / security-assessment deliverable**, not a bounty
+submission: executive summary, Likelihood × Impact risk rating + full CVSS 3.1
+vector, OWASP WSTG / Top 10 / CWE + optional compliance mapping (ISO/IEC 27001,
+PCI DSS, IEC 62443), remediation priority, and a retest/closure section.
+Backed by `cbh report <finding> --platform pentest` and the `report-pentest`
+skill. Pairs with `/coverage` (recall caveats) and `/retest` (closure).
 
 ### HackerOne Format
 - Markdown sections: Summary, Vulnerability Details, Steps to Reproduce, Impact, Recommended Fix
